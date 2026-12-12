@@ -1,4 +1,13 @@
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  Fragment,
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import type { CSSProperties, KeyboardEvent, MouseEvent } from "react";
 import * as DropdownMenu from "@radix-ui/react-dropdown-menu";
 import * as Dialog from "@radix-ui/react-dialog";
@@ -30,8 +39,9 @@ import { useIsCompactViewport } from "./components/ui/hooks/use-compact-viewport
 import { cn } from "./lib/utils";
 import { usePortalScopeProps } from "./lib/portal-scope";
 import {
-  DEFAULT_SECTION_CONFIG,
+  isRunning,
   DEFAULT_VIEW_PREFERENCES,
+  newThreadProjects,
   organizeThreads,
 } from "./organize";
 import type {
@@ -71,19 +81,32 @@ function titleOf(thread: PluginSidebarThread): string {
   return thread.title ?? thread.titleFallback ?? "Untitled thread";
 }
 
-function isRunning(thread: PluginSidebarThread): boolean {
-  return (
-    Object.values(thread.activity).some((count) => count > 0) ||
-    [
-      "background-agent",
-      "background-command",
-      "goal",
-      "plan-mode",
-      "runtime",
-      "workflow",
-      "working-draft",
-    ].includes(thread.indicator)
-  );
+type SidebarScope =
+  | { kind: "resume" }
+  | { kind: "project"; id: string; name: string };
+
+const clockTime = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const shortDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const fullDate = new Intl.DateTimeFormat(undefined, {
+  month: "short", day: "numeric", year: "numeric",
+});
+const exactTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
+
+function activityDate(timestamp: number, today: Date) {
+  const date = new Date(timestamp);
+  if (date.toDateString() === today.toDateString()) return clockTime.format(date);
+  return (date.getFullYear() === today.getFullYear() ? shortDate : fullDate).format(date);
+}
+
+function useLocalDay() {
+  const [today, setToday] = useState(() => new Date());
+  useEffect(() => {
+    const tomorrow = new Date(today);
+    tomorrow.setHours(24, 0, 0, 0);
+    const timer = window.setTimeout(() => setToday(new Date()), tomorrow.getTime() - Date.now());
+    return () => window.clearTimeout(timer);
+  }, [today]);
+  return today;
 }
 
 type RowStatus = "attention" | "unread" | "working" | null;
@@ -218,10 +241,7 @@ function ThreadMenu({
           className="ts-menu-trigger"
           aria-label={triggerLabel}
           onClick={(event) => {
-            // The row is an <a href>; without preventDefault the browser
-            // navigates on tap. stopPropagation keeps the row's own open
-            // handler from firing. Since preventDefault makes MobileTrigger
-            // skip its toggle, drive the open state here.
+            // preventDefault makes MobileTrigger skip its own toggle.
             event.preventDefault();
             event.stopPropagation();
             setOpen((previous) => !previous);
@@ -235,6 +255,7 @@ function ThreadMenu({
           srLabel={triggerLabel}
           contentClassName="ts-sheet-menu"
         >
+          <div className="ts-action-title">{titleOf(thread)}</div>
           <div className="ts-sheet-list" role="menu">
             {items.map((item) => (
               <button
@@ -276,10 +297,14 @@ function ThreadMenu({
       <DropdownMenu.Portal>
         <DropdownMenu.Content
           {...portalScopeProps}
-          className="ts-menu"
+          className="ts-menu ts-action-menu"
           sideOffset={4}
           align="end"
         >
+          <DropdownMenu.Label className="ts-action-title">
+            {titleOf(thread)}
+          </DropdownMenu.Label>
+          <DropdownMenu.Separator className="ts-menu-separator" />
           {items.map((item) => (
             <Fragment key={item.key}>
               {item.separatorBefore ? (
@@ -305,6 +330,11 @@ function ThreadMenu({
 
 function ThreadRow({
   row,
+  scope,
+  today,
+  showCreated,
+  searchTarget,
+  onShowProject,
   active,
   providerName,
   providerLogoUrl,
@@ -316,6 +346,11 @@ function ThreadRow({
   onNavigate,
 }: {
   row: OrganizedRow;
+  scope: SidebarScope | null;
+  today: Date;
+  showCreated: boolean;
+  searchTarget?: string;
+  onShowProject: (project: SidebarScope) => void;
   active: boolean;
   providerName: string;
   providerLogoUrl: string | null;
@@ -326,7 +361,8 @@ function ThreadRow({
   setExpanded: (expanded: boolean) => void;
   onNavigate: () => void;
 }) {
-  const { thread, depth, childCount } = row;
+  const { thread, depth, childCount, projectName } = row;
+  const timestamp = showCreated ? thread.createdAt : thread.updatedAt;
   const actions = experimental_useSidebarThreadActions();
   const split = experimental_useSidebarThreadSplit(thread.id);
   const { pullRequest } = experimental_useSidebarThreadPullRequest(thread.id);
@@ -371,20 +407,12 @@ function ThreadRow({
 
   return (
     <div className="ts-row-wrap" style={{ paddingLeft: depth * 10 }}>
-      <a
-        href={`/threads/${thread.id}`}
+      <div
         className="ts-row"
         data-active={active ? "" : undefined}
         data-unread={thread.isUnread ? "" : undefined}
-        data-sidebar-thread-shortcut-target=""
-        data-sidebar-thread-id={thread.id}
-        title={titleOf(thread)}
-        onClick={openThread}
-        onDoubleClick={(event) => {
-          event.preventDefault();
-          setRenaming(true);
-        }}
-        {...split.splitProps}
+        data-resume={scope?.kind === "resume" ? "" : undefined}
+        data-selected={searchTarget ? "" : undefined}
       >
         <span
           className="ts-status"
@@ -437,42 +465,82 @@ function ThreadRow({
               onKeyDown={onRenameKeyDown}
             />
           ) : (
-            <span className="ts-title">{titleOf(thread)}</span>
+            <a
+              id={searchTarget}
+              className="ts-title"
+              href={`/threads/${thread.id}`}
+              data-sidebar-thread-shortcut-target=""
+              data-sidebar-thread-id={thread.id}
+              title={titleOf(thread)}
+              onClick={openThread}
+              onDoubleClick={(event) => {
+                event.preventDefault();
+                setRenaming(true);
+              }}
+              {...split.splitProps}
+            >
+              <span>{titleOf(thread)}</span>
+            </a>
           )}
+          {showPrBadge && pullRequest ? (
+            <UrlLink
+              href={pullRequest.url}
+              className="ts-pr-badge"
+              data-state={pullRequest.state}
+              data-attention={pullRequest.attention}
+              title={pullRequest.title}
+              onClick={(event) => event.stopPropagation()}
+            >
+              <Icon name="GitPullRequest" className="size-3" />
+              {pullRequest.number}
+            </UrlLink>
+          ) : null}
+          {childCount > 0 ? (
+            <button
+              className="ts-fork-badge"
+              aria-label={`${expanded ? "Hide" : "Show"} ${childCount} child threads`}
+              onClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                setExpanded(!expanded);
+              }}
+            >
+              <Icon
+                name={expanded ? "ChevronDown" : "ChevronRight"}
+                className="size-3"
+              />
+              <Icon name="Fork" className="size-3" />
+              {childCount}
+            </button>
+          ) : null}
+          {projectName || scope ? (
+            <span className="ts-row-detail">
+              {projectName ? (
+                <button
+                  type="button"
+                  className="ts-project-link"
+                  aria-label={`Show threads in ${projectName}`}
+                  title={`Show threads in ${projectName}`}
+                  onClick={() => onShowProject({
+                    kind: "project",
+                    id: thread.projectId,
+                    name: projectName,
+                  })}
+                >
+                  {projectName}
+                </button>
+              ) : null}
+              <time
+                dateTime={new Date(timestamp).toISOString()}
+                title={`${showCreated ? "Created" : "Updated"} ${exactTime.format(timestamp)}`}
+              >
+                {activityDate(timestamp, today)}
+              </time>
+            </span>
+          ) : null}
         </span>
-        {showPrBadge && pullRequest ? (
-          <UrlLink
-            href={pullRequest.url}
-            className="ts-pr-badge"
-            data-state={pullRequest.state}
-            data-attention={pullRequest.attention}
-            title={pullRequest.title}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <Icon name="GitPullRequest" className="size-3" />
-            {pullRequest.number}
-          </UrlLink>
-        ) : null}
         <ThreadMenu thread={thread} beginRename={() => setRenaming(true)} />
-        {childCount > 0 ? (
-          <button
-            className="ts-fork-badge"
-            aria-label={`${expanded ? "Hide" : "Show"} ${childCount} child threads`}
-            onClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              setExpanded(!expanded);
-            }}
-          >
-            <Icon
-              name={expanded ? "ChevronDown" : "ChevronRight"}
-              className="size-3"
-            />
-            <Icon name="Fork" className="size-3" />
-            {childCount}
-          </button>
-        ) : null}
-      </a>
+      </div>
     </div>
   );
 }
@@ -820,34 +888,109 @@ function NewProjectDialog({
 }
 
 function ThreadsHeader({
+  scope,
   activeProjectId,
   projects,
+  threads,
   preferences,
   setPreferences,
+  query,
+  setQuery,
+  searchTarget,
+  resultsId,
+  onSearchKeyDown,
   onNavigate,
 }: {
+  scope: SidebarScope | null;
   activeProjectId: string | null;
   projects: readonly { id: string; name: string; isPersonal: boolean }[];
+  threads: readonly PluginSidebarThread[];
   preferences: ViewPreferences;
   setPreferences: (next: ViewPreferences) => void;
+  query: string;
+  setQuery: (value: string) => void;
+  searchTarget?: string;
+  resultsId: string;
+  onSearchKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
   onNavigate: () => void;
 }) {
   const actions = experimental_useSidebarThreadActions();
+  const searchRef = useRef<HTMLInputElement>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const portalScopeProps = usePortalScopeProps();
-  const orderedProjects = [...projects].sort(
-    (a, b) =>
-      Number(b.isPersonal) - Number(a.isPersonal) || a.name.localeCompare(b.name),
+  const { shortcuts, remaining } = useMemo(
+    () => newThreadProjects(projects, threads, activeProjectId),
+    [projects, threads, activeProjectId],
   );
+  const searchPlaceholder = () => {
+    if (scope?.kind === "resume") return "Search projects";
+    if (scope?.kind === "project") return "Search in project";
+    if (preferences.showArchived) return "Search archived";
+    if (preferences.filter === "unread") return "Search unread";
+    if (preferences.filter === "needs-you") return "Search pending";
+    return "Search threads";
+  };
   const openNewThread = (projectId?: string) => {
     actions.openNewThread({ projectId, focusPrompt: true });
     onNavigate();
   };
 
+  const projectItem = (project: (typeof projects)[number]) => (
+    <DropdownMenu.Item
+      key={project.id}
+      className="ts-menu-item ts-project-item"
+      onSelect={() => openNewThread(project.id)}
+    >
+      <span>{project.name}</span>
+      {project.id === activeProjectId ? (
+        <span className="ts-current-project">current</span>
+      ) : null}
+    </DropdownMenu.Item>
+  );
+
   return (
     <div className="ts-header">
-      <h2>Threads</h2>
-      <div className="ts-header-actions">
+      <div className="ts-search">
+        <Icon name="Search" className="size-3.5" />
+        <input
+          ref={searchRef}
+          type="search"
+          aria-label="Search threads"
+          placeholder={searchPlaceholder()}
+          autoComplete="off"
+          spellCheck={false}
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          aria-controls={resultsId}
+          aria-activedescendant={searchTarget}
+          onKeyDown={onSearchKeyDown}
+        />
+        {query ? (
+          <button
+            type="button"
+            className="ts-header-button"
+            aria-label="Clear search"
+            onClick={() => {
+              setQuery("");
+              searchRef.current?.focus();
+            }}
+          >
+            <Icon name="X" className="size-3.5" />
+          </button>
+        ) : null}
+      </div>
+      {scope?.kind === "project" ? (
+        <button
+          type="button"
+          className="ts-header-button"
+          aria-label={`New thread in ${scope.name}`}
+          title={`New thread in ${scope.name}`}
+          onClick={() => openNewThread(scope.id)}
+        >
+          <Icon name="Plus" className="size-4" />
+        </button>
+      ) : null}
+      <div className="ts-header-actions" hidden={!!scope}>
         <DropdownMenu.Root>
           <DropdownMenu.Trigger asChild>
             <button className="ts-header-button" aria-label="New thread">
@@ -864,22 +1007,7 @@ function ThreadsHeader({
               <DropdownMenu.Label className="ts-menu-label">
                 New thread in…
               </DropdownMenu.Label>
-              {orderedProjects.map((project, index) => (
-                <Fragment key={project.id}>
-                  {index === 1 && orderedProjects[0]?.isPersonal ? (
-                    <DropdownMenu.Separator className="ts-menu-separator" />
-                  ) : null}
-                  <DropdownMenu.Item
-                    className="ts-menu-item ts-project-item"
-                    onSelect={() => openNewThread(project.id)}
-                  >
-                    <span>{project.name}</span>
-                    {project.id === activeProjectId ? (
-                      <span className="ts-current-project">current</span>
-                    ) : null}
-                  </DropdownMenu.Item>
-                </Fragment>
-              ))}
+              {shortcuts.map(projectItem)}
               <DropdownMenu.Separator className="ts-menu-separator" />
               <DropdownMenu.Item
                 className="ts-menu-item"
@@ -888,6 +1016,15 @@ function ThreadsHeader({
                 <Icon name="FolderPlus" className="size-4" />
                 New project…
               </DropdownMenu.Item>
+              {remaining.length ? (
+                <>
+                  <DropdownMenu.Separator className="ts-menu-separator" />
+                  <DropdownMenu.Label className="ts-menu-label">
+                    Other projects
+                  </DropdownMenu.Label>
+                  {remaining.map(projectItem)}
+                </>
+              ) : null}
             </DropdownMenu.Content>
           </DropdownMenu.Portal>
         </DropdownMenu.Root>
@@ -916,6 +1053,16 @@ function ThreadsHeader({
                 <ViewRadioItem value="project">Project</ViewRadioItem>
               </DropdownMenu.RadioGroup>
               <DropdownMenu.Separator className="ts-menu-separator" />
+              <DropdownMenu.CheckboxItem
+                className="ts-menu-item ts-radio-item"
+                checked={preferences.wrapTitles}
+                onCheckedChange={(checked) =>
+                  setPreferences({ ...preferences, wrapTitles: checked === true })
+                }
+              >
+                <span>Wrap thread titles</span>
+                <DropdownMenu.ItemIndicator className="ts-radio-dot" />
+              </DropdownMenu.CheckboxItem>
               <DropdownMenu.CheckboxItem
                 className="ts-menu-item ts-radio-item"
                 checked={preferences.pullRequests !== "hidden"}
@@ -984,8 +1131,70 @@ function ThreadsSidebar({
   activeThreadId,
   activeProjectId,
   onNavigate,
-  searchQuery,
-}: PluginThreadListProps) {
+  searchQuery: hostQuery,
+  experimental_scrollElement: scrollElement,
+}: PluginThreadListProps & { experimental_scrollElement?: HTMLElement }) {
+  const actions = experimental_useSidebarThreadActions();
+  const today = useLocalDay();
+  const resultsId = useId();
+  const resultsRef = useRef<HTMLDivElement>(null);
+  const [query, setQuery] = useState("");
+  const [selectedThread, setSelectedThread] = useState<string | null>(null);
+  const [scope, setScope] = useState<SidebarScope | null>(null);
+  const history = useRef<{
+    scope: SidebarScope | null;
+    query: string;
+    scroll: number;
+    beforeSearch: number | null;
+  }[]>([]);
+  const searchQuery = [hostQuery, query].join(" ").trim();
+  useLayoutEffect(() => setSelectedThread(null), [searchQuery, scope]);
+  const previousScroll = useRef<number | null>(null);
+  const restoreScroll = useRef<number | null>(null);
+  const showScope = (next: SidebarScope) => {
+    history.current.push({
+      scope,
+      query,
+      scroll: scrollElement?.scrollTop ?? 0,
+      beforeSearch: previousScroll.current,
+    });
+    previousScroll.current = null;
+    restoreScroll.current = 0;
+    setScope(next);
+    setQuery("");
+  };
+  const goBack = () => {
+    const previous = history.current.pop();
+    if (!previous) return;
+    previousScroll.current = previous.beforeSearch;
+    restoreScroll.current = previous.scroll;
+    setScope(previous.scope);
+    setQuery(previous.query);
+  };
+  const changeQuery = (next: string) => {
+    if (scrollElement && !query.trim() && next.trim()) {
+      previousScroll.current = scrollElement.scrollTop;
+    }
+    setQuery(next);
+  };
+  useLayoutEffect(() => {
+    if (!scrollElement) return;
+    if (restoreScroll.current !== null) {
+      scrollElement.scrollTop = restoreScroll.current;
+      restoreScroll.current = null;
+    } else if (searchQuery) {
+      scrollElement.scrollTop = 0;
+    } else if (previousScroll.current !== null) {
+      scrollElement.scrollTop = previousScroll.current;
+      previousScroll.current = null;
+    }
+  }, [searchQuery, scope, scrollElement]);
+
+  const navigate = () => {
+    previousScroll.current = null;
+    setQuery("");
+    onNavigate();
+  };
   const state = experimental_useSidebarThreads();
   const providersState = experimental_useProviders();
   const settings = useSettings();
@@ -1039,11 +1248,46 @@ function ThreadsSidebar({
   const sections = organizeThreads({
     threads: state.threads,
     projects: state.projects,
-    preferences: { ...viewPreferences, projectId: "all" },
+    preferences: {
+      ...viewPreferences,
+      filter: scope ? "all" : viewPreferences.filter,
+      projectId: scope?.kind === "project" ? scope.id : "all",
+    },
+    resumeByProject: scope?.kind === "resume",
     config: sectionConfig,
     pullRequestThreadIds: prIds,
     searchQuery,
   });
+  const matches = searchQuery ? sections[0]?.rows ?? [] : [];
+  const selectedIndex = Math.max(0, matches.findIndex((row) => row.thread.id === selectedThread));
+  const selected = matches[selectedIndex]?.thread;
+  const selectedId = selected ? `${resultsId}-${selected.id}` : undefined;
+  const onSearchKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing) return;
+    const { key } = event;
+    if (key === "Escape" && (query || scope)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (query) changeQuery("");
+      else goBack();
+    } else if (selected && (key === "ArrowDown" || key === "ArrowUp")) {
+      event.preventDefault();
+      event.stopPropagation();
+      const delta = key === "ArrowDown" ? 1 : -1;
+      const index = (selectedIndex + delta + matches.length) % matches.length;
+      setSelectedThread(matches[index].thread.id);
+    } else if (key === "Enter" && selected) {
+      event.preventDefault();
+      actions.open(selected.id, { split: event.metaKey || event.ctrlKey });
+      navigate();
+    }
+  };
+  useLayoutEffect(() => {
+    if (selectedThread && selectedThread === selected?.id) {
+      resultsRef.current?.querySelector("[data-selected]")?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [selectedIndex, selectedThread, selected?.id]);
+
   const byId = new Map(state.threads.map((thread) => [thread.id, thread]));
   const childrenById = new Map<string, PluginSidebarThread[]>();
   for (const thread of state.threads) {
@@ -1052,7 +1296,7 @@ function ThreadsSidebar({
     children.push(thread);
     childrenById.set(thread.parentThreadId, children);
   }
-  const rowStatusFor = (thread: PluginSidebarThread): RowStatus => {
+  const rowStatusFor = (thread: PluginSidebarThread, includeChildren = true): RowStatus => {
     const own: RowStatus = thread.hasPendingInteraction
       ? "attention"
       : thread.isUnread
@@ -1060,7 +1304,8 @@ function ThreadsSidebar({
         : isRunning(thread)
           ? "working"
           : null;
-    const childStatuses = (childrenById.get(thread.id) ?? []).map(rowStatusFor);
+    if (!includeChildren) return own;
+    const childStatuses = (childrenById.get(thread.id) ?? []).map((child) => rowStatusFor(child));
     const statuses = [own, ...childStatuses];
     if (statuses.includes("attention")) return "attention";
     if (statuses.includes("unread")) return "unread";
@@ -1069,6 +1314,7 @@ function ThreadsSidebar({
   };
   const expanded = new Set(expandedParents);
   const isRowVisible = (row: OrganizedRow) => {
+    if (row.depth === 0) return true;
     let parentId = row.thread.parentThreadId;
     while (parentId && byId.has(parentId)) {
       if (!expanded.has(parentId) && row.thread.id !== activeThreadId) return false;
@@ -1103,105 +1349,109 @@ function ThreadsSidebar({
             />
           ))
         : null}
-      <ThreadsHeader
-        activeProjectId={activeProjectId}
-        projects={state.projects}
-        preferences={viewPreferences}
-        setPreferences={setPreferences}
-        onNavigate={onNavigate}
-      />
-      <div className="ts-sections">
+      <div className="ts-toolbar">
+        <ThreadsHeader
+          scope={scope}
+          threads={state.threads}
+          activeProjectId={activeProjectId}
+          projects={state.projects}
+          preferences={viewPreferences}
+          setPreferences={setPreferences}
+          query={query}
+          setQuery={changeQuery}
+          searchTarget={selectedId}
+          resultsId={resultsId}
+          onSearchKeyDown={onSearchKeyDown}
+          onNavigate={navigate}
+        />
+        {scope ? (
+          <button type="button" className="ts-scope" onClick={goBack}>
+            <Icon name="ChevronLeft" className="size-3.5" />
+            <span className="ts-back">Back</span>
+            <span className="ts-scope-name">
+              {scope.kind === "resume" ? "Resume by project" : scope.name}
+            </span>
+          </button>
+        ) : !searchQuery && !viewPreferences.showArchived ? (
+          <button
+            type="button"
+            className="ts-scope"
+            onClick={() => showScope({ kind: "resume" })}
+          >
+            <Icon name="Folder" className="size-3.5" />
+            <span className="ts-scope-name">Resume by project</span>
+            <Icon name="ChevronRight" className="size-3" />
+          </button>
+        ) : null}
+      </div>
+      <div
+        ref={resultsRef}
+        id={resultsId}
+        className="ts-sections"
+        data-wrap={viewPreferences.wrapTitles ? "" : undefined}
+      >
         {sections.length === 0 ? (
-          <div className="ts-state">No matching threads.</div>
+          <div className="ts-state" role="status">No matching threads.</div>
         ) : (
           sections.map((section) => {
-            const isCollapsed = collapsed.includes(section.id);
+            const isCollapsed = !scope && !searchQuery && collapsed.includes(section.id);
             return (
               <section key={section.id} className="ts-section">
-                <button
-                  className="ts-section-header"
-                  data-tone={section.tone}
-                  onClick={() =>
-                    setCollapsed(
-                      isCollapsed
-                        ? collapsed.filter((id) => id !== section.id)
-                        : [...collapsed, section.id],
-                    )
-                  }
-                >
-                  <Icon
-                    name={isCollapsed ? "ChevronRight" : "ChevronDown"}
-                    className="size-3"
-                  />
-                  <span>{section.title}</span>
-                  {section.showCount ? (
-                    <span className="ts-count">{section.rows.length}</span>
-                  ) : null}
-                </button>
-                {!isCollapsed
-                  ? section.rows.filter(isRowVisible).map((row) => {
-                      const subgroupCollapseId = row.subgroupId
-                        ? `subgroup:${section.id}:${row.subgroupId}`
-                        : null;
-                      const subgroupCollapsed = subgroupCollapseId
-                        ? collapsed.includes(subgroupCollapseId)
-                        : false;
-                      return (
-                        <Fragment key={row.thread.id}>
-                          {row.subgroupTitle && subgroupCollapseId ? (
-                            <button
-                              className="ts-subgroup"
-                              aria-expanded={!subgroupCollapsed}
-                              onClick={() =>
-                                setCollapsed(
-                                  subgroupCollapsed
-                                    ? collapsed.filter(
-                                        (id) => id !== subgroupCollapseId,
-                                      )
-                                    : [...collapsed, subgroupCollapseId],
-                                )
-                              }
-                            >
-                              <Icon
-                                name={
-                                  subgroupCollapsed
-                                    ? "ChevronRight"
-                                    : "ChevronDown"
-                                }
-                                className="size-3"
-                              />
-                              <span>{row.subgroupTitle}</span>
-                            </button>
-                          ) : null}
-                          {!subgroupCollapsed ? (
-                            <ThreadRow
-                        row={row}
-                        active={row.thread.id === activeThreadId}
-                        providerName={
-                          providers.get(row.thread.providerId)?.displayName ??
-                          row.thread.providerId
-                        }
-                        providerLogoUrl={
-                          providers.get(row.thread.providerId)?.logoUrl ?? null
-                        }
-                        rowStatus={rowStatusFor(row.thread)}
-                        showPrBadge={showPrBadges}
-                        showProviderHarness={showProviderHarness}
-                        expanded={expanded.has(row.thread.id)}
-                        setExpanded={(next) =>
-                          setExpandedParents(
-                            next
-                              ? [...expandedParents, row.thread.id]
-                              : expandedParents.filter((id) => id !== row.thread.id),
-                          )
-                        }
-                        onNavigate={onNavigate}
-                            />
-                          ) : null}
-                        </Fragment>
-                      );
-                    })
-                  : null}
+                {searchQuery ? (
+                  <div className="ts-result-count" role="status">
+                    {section.rows.length} {section.rows.length === 1 ? "result" : "results"}
+                  </div>
+                ) : scope ? null : (
+                  <button
+                    className="ts-section-header"
+                    aria-expanded={!isCollapsed}
+                    onClick={() =>
+                      setCollapsed(
+                        isCollapsed
+                          ? collapsed.filter((id) => id !== section.id)
+                          : [...collapsed, section.id],
+                      )
+                    }
+                  >
+                    <Icon
+                      name={isCollapsed ? "ChevronRight" : "ChevronDown"}
+                      className="size-3"
+                    />
+                    <span>{section.title}</span>
+                    {section.showCount ? (
+                      <span className="ts-count">{section.rows.length}</span>
+                    ) : null}
+                  </button>
+                )}
+                {!isCollapsed && section.rows.filter(isRowVisible).map((row) => {
+                  const provider = providers.get(row.thread.providerId);
+                  return (
+                    <ThreadRow
+                      key={row.thread.id}
+                      row={row}
+                      scope={scope}
+                      today={today}
+                      showCreated={!scope && viewPreferences.sort === "created"}
+                      searchTarget={selected?.id === row.thread.id ? selectedId : undefined}
+                      onShowProject={showScope}
+                      active={row.thread.id === activeThreadId}
+                      providerName={provider?.displayName ?? row.thread.providerId}
+                      providerLogoUrl={provider?.logoUrl ?? null}
+                      rowStatus={rowStatusFor(row.thread, row.childCount > 0)}
+                      showPrBadge={showPrBadges}
+                      showProviderHarness={showProviderHarness}
+                      expanded={expanded.has(row.thread.id)}
+                      setExpanded={(next) =>
+                        setExpandedParents(
+                          next
+                            ? [...expandedParents, row.thread.id]
+                            : expandedParents.filter((id) => id !== row.thread.id),
+                        )
+                      }
+                      onNavigate={navigate}
+                    />
+                  );
+                })}
               </section>
             );
           })
@@ -1216,7 +1466,7 @@ export default definePluginApp((app) => {
     id: "threads-sidebar",
     title: "Threads Sidebar",
     description:
-      "Organize threads by recency or project with attention, PR, and running sections.",
+      "Search threads, resume projects, and see which threads need attention or are running.",
     component: ThreadsSidebar,
   });
 });

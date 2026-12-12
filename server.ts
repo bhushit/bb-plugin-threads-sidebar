@@ -92,12 +92,12 @@ export default async function plugin(bb: BbPluginApi) {
     },
     showAttentionSection: {
       type: "boolean",
-      label: "Show Attention section",
+      label: "Include threads that need attention",
       default: true,
     },
     attentionIncludesUnread: {
       type: "boolean",
-      label: "Include unread threads in Attention",
+      label: "Treat unread threads as needing attention",
       default: true,
     },
     showPrSection: {
@@ -107,7 +107,7 @@ export default async function plugin(bb: BbPluginApi) {
     },
     showRunningSection: {
       type: "boolean",
-      label: "Show Running section",
+      label: "Include running threads in the activity list",
       default: true,
     },
     showPrBadges: {

@@ -15,6 +15,7 @@ export interface ViewPreferences {
   pullRequests: PullRequestView;
   projectId: string;
   showArchived: boolean;
+  wrapTitles: boolean;
 }
 
 export interface SectionConfig {
@@ -29,16 +30,12 @@ export interface OrganizedRow {
   thread: PluginSidebarThread;
   depth: number;
   childCount: number;
-  /** Project heading inserted before this root inside a compound section. */
-  subgroupTitle?: string;
-  /** Project id shared by every row under a compound project heading. */
-  subgroupId?: string;
+  projectName?: string;
 }
 
 export interface OrganizedSection {
   id: string;
   title: string;
-  tone?: "attention" | "running";
   showCount?: boolean;
   rows: OrganizedRow[];
 }
@@ -50,6 +47,7 @@ export const DEFAULT_VIEW_PREFERENCES: ViewPreferences = {
   pullRequests: "smart",
   projectId: "all",
   showArchived: false,
+  wrapTitles: false,
 };
 
 export const DEFAULT_SECTION_CONFIG: SectionConfig = {
@@ -60,7 +58,7 @@ export const DEFAULT_SECTION_CONFIG: SectionConfig = {
   showRunningSection: true,
 };
 
-function isRunning(thread: PluginSidebarThread): boolean {
+export function isRunning(thread: PluginSidebarThread): boolean {
   return (
     Object.values(thread.activity).some((count) => count > 0) ||
     [
@@ -87,6 +85,32 @@ function sorter(sort: Sort) {
   };
 }
 
+/** Keep the current project handy, then offer up to three recently active ones. */
+export function newThreadProjects(
+  projects: readonly PluginSidebarProject[],
+  threads: readonly PluginSidebarThread[],
+  activeProjectId: string | null,
+) {
+  const updated = new Map<string, number>();
+  for (const thread of threads) {
+    if (thread.parentThreadId || thread.isArchived || ("isHidden" in thread && thread.isHidden))
+      continue;
+    updated.set(thread.projectId, Math.max(updated.get(thread.projectId) ?? 0, thread.updatedAt));
+  }
+  const current = projects.filter((project) => project.id === activeProjectId);
+  const recent = projects
+    .filter((project) => project.id !== activeProjectId && updated.has(project.id))
+    .sort((a, b) => updated.get(b.id)! - updated.get(a.id)! || a.name.localeCompare(b.name))
+    .slice(0, 3);
+  const shortcuts = [...current, ...recent];
+  const remaining = projects
+    .filter((project) => !shortcuts.includes(project))
+    .sort((a, b) =>
+      Number(b.isPersonal) - Number(a.isPersonal) || a.name.localeCompare(b.name),
+    );
+  return { shortcuts, remaining };
+}
+
 function flattenTree(
   roots: PluginSidebarThread[],
   children: Map<string, PluginSidebarThread[]>,
@@ -103,66 +127,51 @@ function flattenTree(
   return rows;
 }
 
-function flattenProjectGroups(
+function projectSections(
   roots: PluginSidebarThread[],
   children: Map<string, PluginSidebarThread[]>,
   projects: readonly PluginSidebarProject[],
   sort: Sort,
-  personalFirst: boolean,
-): OrganizedRow[] {
+): OrganizedSection[] {
   const grouped = new Map<string, PluginSidebarThread[]>();
   for (const root of roots) {
     const group = grouped.get(root.projectId) ?? [];
     group.push(root);
     grouped.set(root.projectId, group);
   }
-  const projectMetric = (projectId: string): number => {
-    const projectRoots = grouped.get(projectId) ?? [];
-    if (projectRoots.length === 0) return 0;
-    return Math.max(
-      ...projectRoots.map((thread) =>
-        sort === "created" ? thread.createdAt : thread.updatedAt,
-      ),
-    );
-  };
-  const orderedProjects = [...projects].sort((a, b) => {
-    // Personal status is a primary key only when the caller explicitly wants
-    // personal projects grouped first (the "group by project" view). In the
-    // recency-bucketed view we order projects purely by their most recent
-    // thread, so the project with the latest activity always sits on top.
-    if (personalFirst) {
-      const personalOrder = Number(b.isPersonal) - Number(a.isPersonal);
-      if (personalOrder !== 0) return personalOrder;
-    }
-    if (sort === "name") return a.name.localeCompare(b.name);
-    return projectMetric(b.id) - projectMetric(a.id) || a.name.localeCompare(b.name);
-  });
-  const rows: OrganizedRow[] = [];
-  for (const project of orderedProjects) {
-    const projectRoots = grouped.get(project.id);
-    if (!projectRoots?.length) continue;
-    const projectRows = flattenTree(projectRoots, children, sort);
-    const first = projectRows[0];
-    if (first) first.subgroupTitle = project.name;
-    for (const row of projectRows) row.subgroupId = project.id;
-    rows.push(...projectRows);
-  }
-  return rows;
+
+  const compare = sorter(sort);
+  return projects
+    .filter((project) => grouped.has(project.id))
+    .map((project) => ({
+      project,
+      rows: flattenTree(grouped.get(project.id)!, children, sort),
+    }))
+    .sort((a, b) => {
+      const personal = Number(b.project.isPersonal) - Number(a.project.isPersonal);
+      if (personal) return personal;
+      const byName = a.project.name.localeCompare(b.project.name);
+      if (sort === "name") return byName;
+      return compare(a.rows[0].thread, b.rows[0].thread) || byName;
+    })
+    .map(({ project, rows }) => ({
+      id: `project:${project.id}`,
+      title: project.name,
+      rows,
+    }));
 }
 
-function recencyBucket(updatedAt: number, now: number): [string, string] {
-  const current = new Date(now);
-  const startToday = new Date(
-    current.getFullYear(),
-    current.getMonth(),
-    current.getDate(),
-  ).getTime();
-  const age = startToday - updatedAt;
-  if (updatedAt >= startToday) return ["today", "Today"];
-  if (age < 2 * 86_400_000) return ["yesterday", "Yesterday"];
-  if (age < 7 * 86_400_000) return ["previous-7", "Previous 7 days"];
-  if (age < 30 * 86_400_000) return ["previous-30", "Previous 30 days"];
-  return ["older", "Older"];
+function recencyBuckets(now: number) {
+  const today = new Date(now);
+  const midnight = (daysAgo: number) =>
+    new Date(today.getFullYear(), today.getMonth(), today.getDate() - daysAgo).getTime();
+  return [
+    { id: "today", title: "Today", since: midnight(0) },
+    { id: "yesterday", title: "Yesterday", since: midnight(1) },
+    { id: "previous-7", title: "Previous 7 days", since: midnight(7) },
+    { id: "previous-30", title: "Previous 30 days", since: midnight(30) },
+    { id: "older", title: "Older", since: -Infinity },
+  ];
 }
 
 export function organizeThreads({
@@ -171,6 +180,7 @@ export function organizeThreads({
   preferences,
   config,
   pullRequestThreadIds,
+  resumeByProject = false,
   searchQuery = "",
   now = Date.now(),
 }: {
@@ -179,48 +189,67 @@ export function organizeThreads({
   preferences: ViewPreferences;
   config: SectionConfig;
   pullRequestThreadIds: ReadonlySet<string>;
+  resumeByProject?: boolean;
   searchQuery?: string;
   now?: number;
 }): OrganizedSection[] {
   const projectById = new Map(projects.map((project) => [project.id, project]));
-  const query = searchQuery.trim().toLocaleLowerCase();
+  const terms = searchQuery.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
   const visible = threads.filter((thread) => {
-    if (!preferences.showArchived && thread.isArchived) return false;
-    if (preferences.showArchived && !thread.isArchived) return false;
+    if ("isHidden" in thread && thread.isHidden) return false;
+    if (preferences.showArchived !== thread.isArchived) return false;
     if (preferences.projectId !== "all" && thread.projectId !== preferences.projectId)
       return false;
     if (preferences.filter === "unread" && !thread.isUnread) return false;
     if (preferences.filter === "needs-you" && !thread.hasPendingInteraction)
       return false;
-    if (query) {
-      const haystack = [
-        titleOf(thread),
-        projectById.get(thread.projectId)?.name,
-        thread.environment?.branchName,
-        thread.host?.name,
-      ]
-        .filter(Boolean)
-        .join(" ")
-        .toLocaleLowerCase();
-      if (!haystack.includes(query)) return false;
-    }
     return true;
   });
+  const matches = (thread: PluginSidebarThread) => {
+    const haystack = [
+      titleOf(thread),
+      projectById.get(thread.projectId)?.name,
+      thread.environment?.branchName,
+      thread.host?.name,
+    ].filter(Boolean).join(" ").toLocaleLowerCase();
+    return terms.every((term) =>
+      haystack.includes(term) ||
+      (term.startsWith("thr_") && thread.id.toLocaleLowerCase().includes(term)),
+    );
+  };
+  const flatRow = (thread: PluginSidebarThread): OrganizedRow => ({
+    thread,
+    depth: 0,
+    childCount: 0,
+    projectName: preferences.projectId === "all"
+      ? projectById.get(thread.projectId)?.name
+      : undefined,
+  });
+
+  // Select the latest before searching so a title match can never silently
+  // substitute an older conversation in the resume list.
+  if (resumeByProject || preferences.projectId !== "all" || terms.length) {
+    let candidates = visible;
+    if (resumeByProject) {
+      const latest = new Map<string, PluginSidebarThread>();
+      for (const thread of visible) {
+        const previous = latest.get(thread.projectId);
+        if (!previous || thread.updatedAt > previous.updatedAt) {
+          latest.set(thread.projectId, thread);
+        }
+      }
+      candidates = [...latest.values()];
+    }
+    const sort = resumeByProject || preferences.projectId !== "all"
+      ? "activity"
+      : preferences.sort;
+    const rows = (terms.length ? candidates.filter(matches) : candidates)
+      .sort(sorter(sort))
+      .map(flatRow);
+    return rows.length ? [{ id: "results", title: "Results", rows }] : [];
+  }
 
   const byId = new Map(visible.map((thread) => [thread.id, thread]));
-  const rootFor = (thread: PluginSidebarThread): PluginSidebarThread => {
-    let current = thread;
-    const seen = new Set<string>();
-    while (
-      current.parentThreadId &&
-      byId.has(current.parentThreadId) &&
-      !seen.has(current.id)
-    ) {
-      seen.add(current.id);
-      current = byId.get(current.parentThreadId)!;
-    }
-    return current;
-  };
   const roots = visible.filter(
     (thread) => !thread.parentThreadId || !byId.has(thread.parentThreadId),
   );
@@ -232,142 +261,65 @@ export function organizeThreads({
     children.set(thread.parentThreadId, siblings);
   }
 
-  const consumed = new Set<string>();
   const sections: OrganizedSection[] = [];
-  const addSection = (
-    id: string,
-    title: string,
-    predicate: (root: PluginSidebarThread) => boolean,
-    {
-      consume = false,
-      additive = false,
-      groupedByProject = false,
-      showCount = false,
-    }: {
-      consume?: boolean;
-      additive?: boolean;
-      groupedByProject?: boolean;
-      showCount?: boolean;
-    } = {},
-    tone?: OrganizedSection["tone"],
-  ) => {
-    const selected = roots.filter(
-      (root) => (additive || !consumed.has(root.id)) && predicate(root),
-    );
-    if (selected.length === 0) return;
-    if (consume) for (const root of selected) consumed.add(root.id);
-    sections.push({
-      id,
-      title,
-      tone,
-      showCount,
-      rows: groupedByProject
-        ? flattenProjectGroups(
-            selected,
-            children,
-            projects,
-            preferences.sort,
-            false,
-          )
-        : flattenTree(selected, children, preferences.sort),
-    });
+  const addTree = (id: string, title: string, selected: PluginSidebarThread[]) => {
+    if (!selected.length) return;
+    const rows = flattenTree(selected, children, preferences.sort);
+    for (const row of rows) {
+      row.projectName = projectById.get(row.thread.projectId)?.name;
+    }
+    sections.push({ id, title, rows });
   };
+  if (config.showPinnedSection) {
+    addTree("pinned", "Pinned", roots.filter((root) => root.isPinned));
+  }
 
-  if (config.showPinnedSection)
-    addSection("pinned", "Pinned", (root) => root.isPinned, { consume: true });
-  if (config.showAttentionSection)
-    addSection(
-      "attention",
-      "Attention",
-      (root) =>
-        root.hasPendingInteraction ||
-        (config.attentionIncludesUnread && root.isUnread) ||
-        visible.some(
-          (thread) =>
-            rootFor(thread).id === root.id &&
-            (thread.hasPendingInteraction ||
-              (config.attentionIncludesUnread && thread.isUnread)),
-        ),
-      { additive: true, groupedByProject: true, showCount: true },
-      "attention",
-    );
-  if (config.showPrSection)
-    addSection(
-      "pull-requests",
-      "Pull Requests",
-      (root) =>
-        pullRequestThreadIds.has(root.id) ||
-        visible.some(
-          (thread) =>
-            rootFor(thread).id === root.id && pullRequestThreadIds.has(thread.id),
-        ),
-      { additive: true },
-    );
-  if (config.showRunningSection)
-    addSection(
-      "running",
-      "Running",
-      (root) =>
-        isRunning(root) ||
-        visible.some(
-          (thread) => rootFor(thread).id === root.id && isRunning(thread),
-        ),
-      { additive: true, showCount: true },
-      "running",
-    );
+  // Use the actual parent link: filtering can promote children to display roots.
+  const pending: PluginSidebarThread[] = [];
+  const unread: PluginSidebarThread[] = [];
+  const running: PluginSidebarThread[] = [];
+  for (const thread of visible) {
+    if (thread.parentThreadId) continue;
+    if (config.showAttentionSection && thread.hasPendingInteraction) {
+      pending.push(thread);
+    } else if (config.showAttentionSection && config.attentionIncludesUnread && thread.isUnread) {
+      unread.push(thread);
+    } else if (config.showRunningSection && isRunning(thread)) {
+      running.push(thread);
+    }
+  }
+  const activeRows = [pending, unread, running].flatMap((group) =>
+    group.sort(sorter(preferences.sort)).map(flatRow),
+  );
+  if (activeRows.length) {
+    sections.push({
+      id: "activity",
+      title: config.showAttentionSection && config.showRunningSection
+        ? "Attention & running"
+        : config.showAttentionSection ? "Attention" : "Running",
+      showCount: true,
+      rows: activeRows,
+    });
+  }
+  if (config.showPrSection && pullRequestThreadIds.size) {
+    const hasPr = (thread: PluginSidebarThread): boolean =>
+      pullRequestThreadIds.has(thread.id) || !!children.get(thread.id)?.some(hasPr);
+    addTree("pull-requests", "Pull Requests", roots.filter(hasPr));
+  }
 
-  const remaining = roots.filter((root) => !consumed.has(root.id));
+  const remaining = roots.filter((root) => !config.showPinnedSection || !root.isPinned);
   if (preferences.grouping === "project") {
-    const groupedRows = flattenProjectGroups(
-      remaining,
-      children,
-      projects,
-      preferences.sort,
-      true,
-    );
-    for (const row of groupedRows) {
-      if (!row.subgroupTitle) continue;
-      const start = groupedRows.indexOf(row);
-      const next = groupedRows.findIndex(
-        (candidate, index) => index > start && candidate.subgroupTitle,
-      );
-      sections.push({
-        id: `project:${row.thread.projectId}`,
-        title: row.subgroupTitle,
-        rows: groupedRows
-          .slice(start, next === -1 ? undefined : next)
-          .map((candidate) => ({
-            ...candidate,
-            subgroupTitle: undefined,
-            subgroupId: undefined,
-          })),
-      });
-    }
+    sections.push(...projectSections(remaining, children, projects, preferences.sort));
   } else {
-    const buckets = new Map<
-      string,
-      { title: string; roots: PluginSidebarThread[] }
-    >();
-    for (const root of remaining) {
-      const [id, title] = recencyBucket(root.updatedAt, now);
-      const bucket = buckets.get(id) ?? { title, roots: [] };
-      bucket.roots.push(root);
-      buckets.set(id, bucket);
-    }
-    for (const id of ["today", "yesterday", "previous-7", "previous-30", "older"]) {
-      const bucket = buckets.get(id);
-      if (!bucket?.roots.length) continue;
-      sections.push({
-        id,
-        title: bucket.title,
-        rows: flattenProjectGroups(
-          bucket.roots,
-          children,
-          projects,
-          preferences.sort,
-          false,
-        ),
+    // Sort across projects within each date range. Keep forks with their root.
+    let before = Infinity;
+    for (const { id, title, since } of recencyBuckets(now)) {
+      const bucket = remaining.filter((root) => {
+        const date = preferences.sort === "created" ? root.createdAt : root.updatedAt;
+        return date >= since && date < before;
       });
+      before = since;
+      addTree(id, title, bucket);
     }
   }
   return sections;

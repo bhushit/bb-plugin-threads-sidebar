@@ -7,6 +7,7 @@ import {
   DEFAULT_SECTION_CONFIG,
   DEFAULT_VIEW_PREFERENCES,
   organizeThreads,
+  newThreadProjects,
 } from "./organize";
 
 const projects: PluginSidebarProject[] = [
@@ -51,6 +52,27 @@ function thread(
   };
 }
 
+describe("newThreadProjects", () => {
+  it("puts the current project and three recent projects first, without duplicates", () => {
+    const all = [...projects, ...["a", "b", "c", "d", "e"].map((id) => ({
+      id, name: id, isPersonal: false,
+    }))];
+    const hidden = { ...thread("worker", { projectId: "e" }), isHidden: true };
+    const { shortcuts, remaining } = newThreadProjects(all, [
+      thread("1", { projectId: "a", updatedAt: 20 }),
+      thread("2", { projectId: "b", updatedAt: 30 }),
+      thread("3", { projectId: "a", updatedAt: 40 }),
+      thread("4", { projectId: "c", updatedAt: 10 }),
+      thread("5", { projectId: "d", updatedAt: 50, isPinned: true }),
+      thread("child", { projectId: "c", parentThreadId: "4" }),
+      thread("old", { projectId: "personal", isArchived: true }),
+      hidden,
+    ], "work");
+    expect(shortcuts.map((p) => p.id)).toEqual(["work", "d", "a", "b"]);
+    expect(remaining.map((p) => p.id)).toEqual(["personal", "c", "e"]);
+  });
+});
+
 describe("organizeThreads", () => {
   it("keeps Attention and PR additive while Pinned stays out of the main list", () => {
     const busyUnreadPinned = thread("one", {
@@ -75,16 +97,15 @@ describe("organizeThreads", () => {
     });
     expect(sections.map((section) => section.id)).toEqual([
       "pinned",
-      "attention",
+      "activity",
       "pull-requests",
-      "running",
     ]);
     expect(
       sections.map((section) => section.rows.map((row) => row.thread.id)),
-    ).toEqual([["one"], ["one"], ["one"], ["one"]]);
+    ).toEqual([["one"], ["one"], ["one"]]);
   });
 
-  it("puts pending and running threads into quiet top sections", () => {
+  it("prioritizes pending threads in the combined activity section", () => {
     const sections = organizeThreads({
       threads: [
         thread("answer", { hasPendingInteraction: true }),
@@ -104,11 +125,8 @@ describe("organizeThreads", () => {
       pullRequestThreadIds: new Set(),
       now: Date.UTC(2026, 7, 30, 13),
     });
-    expect(sections.map(({ id, tone }) => [id, tone])).toEqual([
-      ["attention", "attention"],
-      ["running", "running"],
-      ["today", undefined],
-    ]);
+    expect(sections.map(({ id }) => id)).toEqual(["activity", "today"]);
+    expect(sections[0]?.rows.map((row) => row.thread.id)).toEqual(["answer", "agent"]);
     expect(sections.at(-1)?.rows.map((row) => row.thread.id)).toEqual([
       "answer",
       "agent",
@@ -125,9 +143,95 @@ describe("organizeThreads", () => {
       now: Date.UTC(2026, 7, 30, 13),
     });
     expect(sections.map((section) => section.id)).toEqual([
-      "running",
+      "activity",
       "today",
     ]);
+  });
+
+  it("lists qualifying top-level threads once, in priority order", () => {
+    const options = {
+      threads: [
+        thread("parent"),
+        thread("sibling", { parentThreadId: "parent" }),
+        thread("running", { indicator: "runtime", updatedAt: 400 }),
+        thread("unread", { isUnread: true, indicator: "runtime", updatedAt: 300 }),
+        thread("pending", {
+          hasPendingInteraction: true,
+          indicator: "runtime",
+          updatedAt: 200,
+        }),
+      ],
+      projects,
+      preferences: DEFAULT_VIEW_PREFERENCES,
+      pullRequestThreadIds: new Set<string>(),
+    };
+    const activity = (config = DEFAULT_SECTION_CONFIG) =>
+      organizeThreads({ ...options, config }).find((section) => section.id === "activity");
+    expect(activity()?.rows.map((row) => [row.thread.id, row.depth])).toEqual([
+      ["pending", 0],
+      ["unread", 0],
+      ["running", 0],
+    ]);
+    expect(activity({
+      ...DEFAULT_SECTION_CONFIG,
+      attentionIncludesUnread: false,
+      showRunningSection: false,
+    })?.rows.map((row) => row.thread.id)).toEqual(["pending"]);
+    expect(activity({ ...DEFAULT_SECTION_CONFIG, showAttentionSection: false })?.title)
+      .toBe("Running");
+    expect(activity({
+      ...DEFAULT_SECTION_CONFIG,
+      showAttentionSection: false,
+      showRunningSection: false,
+    })).toBeUndefined();
+  });
+
+  it("excludes child-only activity even when filters hide the parent", () => {
+    const options = {
+      threads: [
+        thread("parent"),
+        thread("child", { parentThreadId: "parent", isUnread: true }),
+        thread("grandchild", { parentThreadId: "child", hasPendingInteraction: true }),
+        thread("other", { parentThreadId: "absent", indicator: "runtime" }),
+      ],
+      projects,
+      config: DEFAULT_SECTION_CONFIG,
+      pullRequestThreadIds: new Set<string>(),
+    };
+    for (const filter of ["all", "unread", "needs-you"] as const) {
+      const sections = organizeThreads({
+        ...options,
+        preferences: { ...DEFAULT_VIEW_PREFERENCES, filter },
+      });
+      expect(sections.some((section) => section.id === "activity")).toBe(false);
+    }
+  });
+
+  it("resumes one visible thread per project, including pins and recent children", () => {
+    const hidden = { ...thread("worker", { updatedAt: 600 }), isHidden: true };
+    const options = {
+      threads: [
+        thread("older", { updatedAt: 100 }),
+        thread("latest", { parentThreadId: "older", updatedAt: 400 }),
+        thread("pinned", { projectId: "personal", isPinned: true, updatedAt: 300 }),
+        thread("archived", { isArchived: true, updatedAt: 500 }),
+        hidden,
+      ],
+      projects,
+      preferences: { ...DEFAULT_VIEW_PREFERENCES, sort: "name" as const },
+      config: DEFAULT_SECTION_CONFIG,
+      pullRequestThreadIds: new Set<string>(),
+      resumeByProject: true,
+    };
+    const sections = organizeThreads(options);
+    expect(sections).toHaveLength(1);
+    expect(sections[0].rows.map((row) => [row.thread.id, row.projectName])).toEqual([
+      ["latest", "Work"],
+      ["pinned", "Personal"],
+    ]);
+    expect(organizeThreads({ ...options, searchQuery: "older" })).toEqual([]);
+    const matches = organizeThreads({ ...options, searchQuery: "personal" });
+    expect(matches[0].rows.map((row) => row.thread.id)).toEqual(["pinned"]);
   });
 
   it("keeps child threads nested under their parent", () => {
@@ -171,82 +275,95 @@ describe("organizeThreads", () => {
     ]);
   });
 
-  it("orders projects in a time bucket by their newest thread, not personal status", () => {
+  it("interleaves projects in Recent and labels each thread", () => {
+    const at = (hour: number) => new Date(2026, 7, 30, hour).getTime();
     const sections = organizeThreads({
       threads: [
-        thread("work-thread", { updatedAt: Date.UTC(2026, 7, 30, 10) }),
-        thread("personal-thread", {
-          projectId: "personal",
-          updatedAt: Date.UTC(2026, 7, 30, 12),
-        }),
+        thread("earlier", { updatedAt: at(10) }),
+        thread("latest", { updatedAt: at(12) }),
+        thread("middle", { projectId: "personal", updatedAt: at(11) }),
       ],
       projects,
       preferences: DEFAULT_VIEW_PREFERENCES,
       config: DEFAULT_SECTION_CONFIG,
       pullRequestThreadIds: new Set(),
-      now: Date.UTC(2026, 7, 30, 13),
+      now: at(13),
     });
     expect(sections).toHaveLength(1);
-    // Personal has the most recent thread, so its project group sits on top
-    // even though it is a personal project.
-    expect(
-      sections[0]?.rows.map((row) => [row.thread.id, row.subgroupTitle]),
-    ).toEqual([
-      ["personal-thread", "Personal"],
-      ["work-thread", "Work"],
+    expect(sections[0]?.rows.map((row) => [
+      row.thread.id, row.projectName,
+    ])).toEqual([
+      ["latest", "Work"],
+      ["middle", "Personal"],
+      ["earlier", "Work"],
     ]);
   });
 
-  it("orders recent project groups by their newest thread activity", () => {
-    const moreProjects: PluginSidebarProject[] = [
-      { id: "alpha", name: "Alpha", isPersonal: false },
-      { id: "zulu", name: "Zulu", isPersonal: false },
-    ];
+  it("uses local midnights and the selected date for Recently created", () => {
+    const midnight = (daysAgo: number) => new Date(2026, 2, 10 - daysAgo).getTime();
     const sections = organizeThreads({
-      threads: [
-        thread("older-alpha", {
-          projectId: "alpha",
-          updatedAt: Date.UTC(2026, 7, 30, 10),
-        }),
-        thread("newer-zulu", {
-          projectId: "zulu",
-          updatedAt: Date.UTC(2026, 7, 30, 12),
-        }),
-      ],
-      projects: moreProjects,
-      preferences: DEFAULT_VIEW_PREFERENCES,
+      threads: [0, 1, 2, 7, 8, 30, 31].map((age) =>
+        thread(String(age), { createdAt: midnight(age), updatedAt: midnight(0) }),
+      ),
+      projects,
+      preferences: { ...DEFAULT_VIEW_PREFERENCES, sort: "created" },
       config: DEFAULT_SECTION_CONFIG,
       pullRequestThreadIds: new Set(),
-      now: Date.UTC(2026, 7, 30, 13),
+      now: midnight(0),
     });
-    expect(
-      sections[0]?.rows.map((row) => [row.thread.id, row.subgroupTitle]),
-    ).toEqual([
-      ["newer-zulu", "Zulu"],
-      ["older-alpha", "Alpha"],
-    ]);
+    expect(sections.map(({ id, rows }) => [id, rows.map((row) => row.thread.id)]))
+      .toEqual([
+        ["today", ["0"]],
+        ["yesterday", ["1"]],
+        ["previous-7", ["2", "7"]],
+        ["previous-30", ["8", "30"]],
+        ["older", ["31"]],
+      ]);
   });
 
-  it("orders project groups alphabetically only for Name A-Z", () => {
-    const moreProjects: PluginSidebarProject[] = [
-      { id: "alpha", name: "Alpha", isPersonal: false },
-      { id: "zulu", name: "Zulu", isPersonal: false },
-    ];
+  it("sorts names across projects within a date and keeps project labels in Activity", () => {
     const sections = organizeThreads({
       threads: [
-        thread("alpha-thread", { projectId: "alpha" }),
-        thread("zulu-thread", { projectId: "zulu" }),
+        thread("beta", { projectId: "personal", isUnread: true }),
+        thread("alpha", { isUnread: true }),
       ],
-      projects: moreProjects,
+      projects,
       preferences: { ...DEFAULT_VIEW_PREFERENCES, sort: "name" },
       config: DEFAULT_SECTION_CONFIG,
       pullRequestThreadIds: new Set(),
-      now: Date.UTC(2026, 7, 30, 13),
     });
-    expect(sections[0]?.rows.map((row) => row.subgroupTitle)).toEqual([
-      "Alpha",
-      "Zulu",
+    expect(sections[0]?.rows.map((row) => row.projectName)).toEqual([
+      "Work", "Personal",
     ]);
+    expect(sections[1]?.rows.map((row) => row.thread.id)).toEqual(["alpha", "beta"]);
+  });
+
+  it("matches words across fields once per thread, respecting filters", () => {
+    const hit = thread("thr_123", {
+      title: "Fix checkout",
+      host: { id: "host", name: "Mini" },
+      environment: {
+        id: "env", name: null, branchName: "fix/cart", workspaceDisplayKind: "other",
+      },
+      isPinned: true,
+      isUnread: true,
+      indicator: "runtime",
+    });
+    const sections = organizeThreads({
+      threads: [
+        hit,
+        { ...hit, id: "thr_1234", isUnread: false },
+        { ...hit, id: "thr_1235", projectId: "personal" },
+        { ...hit, id: "thr_1236", title: "Fix login" },
+      ],
+      projects,
+      preferences: { ...DEFAULT_VIEW_PREFERENCES, filter: "unread" },
+      config: DEFAULT_SECTION_CONFIG,
+      pullRequestThreadIds: new Set([hit.id]),
+      searchQuery: "  WORK  checkout   mini cart thr_123 ",
+    });
+    expect(sections.map((section) => section.id)).toEqual(["results"]);
+    expect(sections[0]?.rows.map((row) => row.thread.id)).toEqual([hit.id]);
   });
 
   it("filters archived and search views client-side", () => {
